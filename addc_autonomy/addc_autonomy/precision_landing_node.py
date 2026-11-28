@@ -20,7 +20,7 @@ import numpy as np
 
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped, TwistStamped, Point
+from geometry_msgs.msg import PoseStamped, Twist, TwistStamped, Point
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from mavros_msgs.msg import State
@@ -59,7 +59,7 @@ class PrecisionLandingNode(Node):
         self.washout_threshold = float(self.get_parameter('landing_alt_threshold').value)
         self.descent_speed = float(self.get_parameter('descent_speed').value)
         self.spiral_radius_max = float(self.get_parameter('spiral_radius_max').value)
-        self.enable_gui = self.get_parameter('enable_debug_window').value
+        self.enable_gui = str(self.get_parameter('enable_debug_window').value).lower() in ['true', '1', 't']
 
         if self.enable_gui:
             cv2.namedWindow("Precision Landing HUD", cv2.WINDOW_NORMAL)
@@ -70,6 +70,7 @@ class PrecisionLandingNode(Node):
         self.camera_failed = False
         self.current_alt = 10.0
         self.current_local_pos = None
+        self.current_yaw = 0.0
         
         self.pad_locked = False
         self.last_seen_time = 0.0
@@ -86,8 +87,9 @@ class PrecisionLandingNode(Node):
         self.local_pos_sub = self.create_subscription(PoseStamped, '/mavros/local_position/pose', self._local_pos_callback, qos_profile_sensor_data)
         self.state_sub = self.create_subscription(State, '/mavros/state', self._state_callback, qos_profile_sensor_data)
         
-        # ROS 2 Publishers
-        self.velocity_pub = self.create_publisher(TwistStamped, '/mavros/setpoint_velocity/cmd_vel', qos_profile_sensor_data)
+        # ROS 2 Publishers (Publishing both unstamped Twist and stamped TwistStamped for MAVROS compatibility)
+        self.velocity_pub = self.create_publisher(Twist, '/mavros/setpoint_velocity/cmd_vel_unstamped', 10)
+        self.stamped_vel_pub = self.create_publisher(TwistStamped, '/mavros/setpoint_velocity/cmd_vel', 10)
         self.landing_cmd_pub = self.create_publisher(String, '/addc/mission/land_cmd', 10)
         self.status_pub = self.create_publisher(String, '/addc/landing/status', 10)
 
@@ -185,6 +187,10 @@ class PrecisionLandingNode(Node):
     def _local_pos_callback(self, msg: PoseStamped):
         self.current_local_pos = msg.pose.position
         self.current_alt = msg.pose.position.z
+        q = msg.pose.orientation
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self.current_yaw = math.atan2(siny_cosp, cosy_cosp)
 
     def _state_callback(self, msg: State):
         pass
@@ -283,17 +289,34 @@ class PrecisionLandingNode(Node):
         # Pad not found in this physical frame
         return False, 0.0, 0.0
 
+    def _publish_velocity(self, vx: float, vy: float, vz: float):
+        """Broadcasts velocity commands on both stamped and unstamped MAVROS topics."""
+        vel = Twist()
+        vel.linear.x = float(vx)
+        vel.linear.y = float(vy)
+        vel.linear.z = float(vz)
+        self.velocity_pub.publish(vel)
+
+        vel_stamped = TwistStamped()
+        vel_stamped.header.stamp = self.get_clock().now().to_msg()
+        vel_stamped.header.frame_id = "map"
+        vel_stamped.twist = vel
+        self.stamped_vel_pub.publish(vel_stamped)
+
     def _trigger_blind_land(self):
         msg = String()
         msg.data = "LAND"
         self.landing_cmd_pub.publish(msg)
         
         # Directly trigger MAVROS LAND if testing standalone
-        if self.set_mode_client.service_is_ready():
-            req = SetMode.Request()
-            req.custom_mode = "LAND"
-            self.set_mode_client.call_async(req)
-            self.get_logger().info("[Landing] Standalone override: Triggered MAVROS LAND mode.")
+        try:
+            if self.set_mode_client.service_is_ready() or self.set_mode_client.wait_for_service(timeout_sec=0.5):
+                req = SetMode.Request()
+                req.custom_mode = "LAND"
+                self.set_mode_client.call_async(req)
+                self.get_logger().info("[Landing] Standalone override: Triggered MAVROS LAND mode.")
+        except Exception as e:
+            self.get_logger().warn(f"[Landing] Failed to call set_mode service: {e}")
 
         self.publish_status("FALLBACK_BLIND_LAND")
         self.is_active = False
@@ -315,16 +338,10 @@ class PrecisionLandingNode(Node):
                 self.publish_status("WASHOUT_LOCK")
             
             # Send pure vertical descent
-            vel = TwistStamped()
-            vel.header.stamp = self.get_clock().now().to_msg()
-            vel.header.frame_id = "base_link"
-            vel.twist.linear.x = 0.0
-            vel.twist.linear.y = 0.0
-            vel.twist.linear.z = -self.descent_speed
-            self.velocity_pub.publish(vel)
+            self._publish_velocity(0.0, 0.0, -self.descent_speed)
             
-            # If very close to ground, trigger disarm/land
-            if self.current_alt < 0.1:
+            # If very close to ground (< 0.25m), trigger ArduPilot native LAND mode for smooth disarm
+            if self.current_alt < 0.25:
                 self._trigger_blind_land()
             return
 
@@ -338,24 +355,27 @@ class PrecisionLandingNode(Node):
             self.in_spiral_search = False
             self.publish_status("VISUAL_TRACKING")
             
-            vel = TwistStamped()
-            vel.header.stamp = self.get_clock().now().to_msg()
-            vel.header.frame_id = "base_link"
-            vel.twist.linear.x = float(err_x * 0.5)  # P-controller
-            vel.twist.linear.y = float(err_y * 0.5)
-            vel.twist.linear.z = -self.descent_speed
-            self.velocity_pub.publish(vel)
+            if getattr(self, 'use_sim_time', False):
+                # In SITL odometry fallback, err_x and err_y are already in ENU frame
+                vx = float(err_x * 0.5)
+                vy = float(err_y * 0.5)
+            else:
+                # On Physical Hardware, camera image coordinates are in drone body frame:
+                # -err_y is Body Forward (target at top of image is ahead of drone)
+                # +err_x is Body Right (target at right of image is right of drone)
+                v_fwd = float(-err_y * 0.5)
+                v_right = float(err_x * 0.5)
+                # Rotate body velocity into local ENU frame using drone yaw
+                psi = self.current_yaw
+                vx = v_fwd * math.cos(psi) + v_right * math.sin(psi)
+                vy = v_fwd * math.sin(psi) - v_right * math.cos(psi)
+                
+            self._publish_velocity(vx, vy, -self.descent_speed)
         else:
             # Pad lost or not yet found
             if self.pad_locked and (now - self.last_seen_time < 2.0):
                 # Temporary loss, hover and wait
-                vel = TwistStamped()
-                vel.header.stamp = self.get_clock().now().to_msg()
-                vel.header.frame_id = "base_link"
-                vel.twist.linear.x = 0.0
-                vel.twist.linear.y = 0.0
-                vel.twist.linear.z = 0.0
-                self.velocity_pub.publish(vel)
+                self._publish_velocity(0.0, 0.0, 0.0)
                 self.publish_status("HOVER_SEARCHING")
             else:
                 # 3. Localized Spiral Search Fallback
@@ -375,14 +395,7 @@ class PrecisionLandingNode(Node):
                 vx = -radius * math.sin(self.spiral_angle) * 0.5
                 vy = radius * math.cos(self.spiral_angle) * 0.5
                 
-                vel = TwistStamped()
-                vel.header.stamp = self.get_clock().now().to_msg()
-                vel.header.frame_id = "base_link"
-                vel.twist.linear.x = float(vx)
-                vel.twist.linear.y = float(vy)
-                vel.twist.linear.z = 0.0 # Maintain altitude during search
-                self.velocity_pub.publish(vel)
-                
+                self._publish_velocity(vx, vy, 0.0)
                 self.spiral_angle += 0.2
 
     def destroy_node(self):

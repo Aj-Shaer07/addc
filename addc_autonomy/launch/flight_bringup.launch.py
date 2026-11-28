@@ -59,7 +59,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time': False,
-            'target_altitude': LaunchConfiguration('search_altitude')
+            'search_altitude': LaunchConfiguration('search_altitude'),
+            'target_altitude': LaunchConfiguration('search_altitude'),
         }]
     )
 
@@ -70,6 +71,7 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'use_sim_time': False,
+            'enable_debug_window': LaunchConfiguration('enable_gui'),
         }]
     )
 

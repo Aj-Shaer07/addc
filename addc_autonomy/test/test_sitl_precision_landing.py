@@ -4,6 +4,10 @@ test_sitl_precision_landing.py - Unit test suite for precision_landing_node
 Verifies the Fallback logic: Spiral Search, Washout Lock, and Blind GPS Landing.
 """
 
+import sys
+import os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 import unittest
 from unittest.mock import MagicMock, patch
 import rclpy
@@ -54,8 +58,9 @@ class TestPrecisionLandingLogic(unittest.TestCase):
         self.addCleanup(patcher7.stop)
 
         self.node = PrecisionLandingNode()
-        # Mock the velocity publisher
+        # Mock the velocity publishers
         self.node.velocity_pub = MagicMock()
+        self.node.stamped_vel_pub = MagicMock()
         self.node.landing_cmd_pub = MagicMock()
         self.node.status_pub = MagicMock()
 
@@ -86,7 +91,10 @@ class TestPrecisionLandingLogic(unittest.TestCase):
         self.node.velocity_pub.publish.assert_called_once()
         # Check that it commanded spiral velocities, not purely vertical descent
         vel_msg = self.node.velocity_pub.publish.call_args[0][0]
-        self.assertEqual(vel_msg.twist.linear.z, 0.0) # Maintains altitude during search
+        self.assertEqual(vel_msg.linear.z, 0.0) # Maintains altitude during search
+        self.node.stamped_vel_pub.publish.assert_called_once()
+        stamped_msg = self.node.stamped_vel_pub.publish.call_args[0][0]
+        self.assertEqual(stamped_msg.twist.linear.z, 0.0)
 
     def test_03_washout_lock_engagement(self):
         """Fallback B: If altitude < threshold, lock descent regardless of vision."""
@@ -100,9 +108,14 @@ class TestPrecisionLandingLogic(unittest.TestCase):
         self.node.velocity_pub.publish.assert_called_once()
         # Should command pure vertical descent
         vel_msg = self.node.velocity_pub.publish.call_args[0][0]
-        self.assertEqual(vel_msg.twist.linear.x, 0.0)
-        self.assertEqual(vel_msg.twist.linear.y, 0.0)
-        self.assertLess(vel_msg.twist.linear.z, 0.0)
+        self.assertEqual(vel_msg.linear.x, 0.0)
+        self.assertEqual(vel_msg.linear.y, 0.0)
+        self.assertLess(vel_msg.linear.z, 0.0)
+        self.node.stamped_vel_pub.publish.assert_called_once()
+        stamped_msg = self.node.stamped_vel_pub.publish.call_args[0][0]
+        self.assertEqual(stamped_msg.twist.linear.x, 0.0)
+        self.assertEqual(stamped_msg.twist.linear.y, 0.0)
+        self.assertLess(stamped_msg.twist.linear.z, 0.0)
 
 if __name__ == '__main__':
     unittest.main()

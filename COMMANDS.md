@@ -41,21 +41,7 @@ source ~/.bashrc
 
 ```bash
 # Navigate to your colcon workspace (e.g. ~/ros2_ws)
-cd ~/ros2_wssudo apt update
-sudo apt install -y \
-    ros-humble-desktop \
-    ros-humble-mavros \
-    ros-humble-mavros-msgs \
-    ros-humble-cv-bridge \
-    python3-colcon-common-extensions \
-    python3-pip \
-    python3-opencv \
-    python3-numpy \
-    python3-shapely \
-    python3-fastapi \
-    python3-uvicorn \
-    python3-requests
-
+cd ~/ros2_ws
 
 # Build the autonomy package
 colcon build --symlink-install --packages-select addc_autonomy
@@ -130,7 +116,37 @@ ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false
 python3 src/addc/addc_autonomy/test/test_rpi_search_ingestion.py
 ```
 
-**5. Tailscale & Flutter HMI Test**
+**5. Standalone Search Node Ground Verification (Props OFF Handheld Walk Test)**
+*(Proves real GPS, EKF transforms, acceptance radius, and waypoint sequencing on the physical drone before flying)*
+```bash
+# Terminal 1: Start MAVROS (UART to Pixhawk)
+ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
+
+# Terminal 2: Start Search Node
+ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false -p search_altitude:=3.0 -p acceptance_radius:=1.2
+
+# Terminal 3: Monitor search waypoints in real time
+ros2 topic echo /addc/search/waypoint
+
+# Terminal 4: Manually activate search
+ros2 topic pub --once /addc/search/activate std_msgs/msg/Bool "{data: true}"
+```
+*(Pick up the drone with Props OFF and walk towards Waypoint 1. As you cross within 1.2m, the node advances to Waypoint 2).*
+
+**6. Standalone Search Flight Test (In the Air - Search Only, No Vision Interference)**
+*(Tests real autonomous takeoff to 3.0m, sweeping the entire lawnmower grid in the sky, and auto-returning home upon grid completion)*
+```bash
+# Terminal 1: Start MAVROS
+ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
+
+# Terminal 2: Start Search Planner
+ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+
+# Terminal 3: Start Mission Orchestrator (Bypasses vision, dedicates flight to pure search grid)
+ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+```
+
+**7. Tailscale & Flutter HMI Test**
 *(Verifies the Android App can hit the Pi over the mesh VPN)*
 ```bash
 # Terminal 1: Start the HMI Bridge
@@ -140,15 +156,48 @@ ros2 run addc_autonomy hmi_bridge
 python3 src/addc/addc_autonomy/test/test_rpi_hmi_roi.py
 ```
 
-**6. Precision Landing Node Test (Manual Trigger)**
-*(Verifies the landing camera and PID visual servoing)*
+**8. Precision Landing Standalone Tests (Bench & In-Flight)**
+
+#### Option A: Bench / Desk Test (Indoor / Handheld with Live HUD Window)
+*(Verifies camera initialization, Canny edge detection, green bounding box locking, and PID velocity commands without spinning props)*
 ```bash
-# Terminal 1: Boot the node (It will remain 'Idle')
+# Terminal 1: Start the Precision Landing node with HUD preview enabled
 ros2 run addc_autonomy precision_landing --ros-args -p use_sim_time:=false -p enable_debug_window:=true
 
 # Terminal 2: Manually trigger the landing sequence
 ros2 service call /addc/landing/start std_srvs/srv/Trigger
+
+# Terminal 3: Monitor real-time velocity corrections streamed to MAVROS
+ros2 topic echo /mavros/setpoint_velocity/cmd_vel
 ```
+* **What to expect:**
+  * An OpenCV window titled `"Precision Landing HUD"` opens.
+  * Hold the camera over a square pad / sheet of paper.
+  * A **green polygon** outlines the pad and a **red crosshair** marks the centroid.
+  * Terminal 3 prints real-time `vx` (forward) and `vy` (lateral) velocity setpoints.
+  * Move the pad right/left or forward/backward: velocities immediately push opposite to center the error.
+  * Cover the camera or remove the pad: Terminal 1 logs `[Landing] Pad not in FOV. Engaging SPIRAL SEARCH.` and commands expanding circular search velocities.
+
+#### Option B: Standalone Flight Test (In the Air - Precision Landing Only)
+*(Tests real autonomous centering descent, washout lock, and automatic touchdown disarm in the sky)*
+```bash
+# Step 1: Start MAVROS (UART to Pixhawk)
+ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
+
+# Step 2: Fly the drone manually in LOITER or ALT_HOLD to ~3.0m altitude over the field.
+# Once holding position, flip your RC switch to GUIDED mode.
+
+# Step 3 (Terminal 2): Launch the standalone landing node (headless for flight safety)
+ros2 run addc_autonomy precision_landing --ros-args -p use_sim_time:=false -p enable_debug_window:=false
+
+# Step 4 (Terminal 3): Trigger the autonomous landing sequence
+ros2 service call /addc/landing/start std_srvs/srv/Trigger
+```
+* **Autonomous In-Flight Behavior:**
+  1. **Visual Servoing (3.0m to 0.5m):** Drone stays in `GUIDED` mode, continuously adjusts pitch/roll to center over the pad while descending at 0.3 m/s.
+  2. **Washout Lock (0.5m to 0.25m):** Drone freezes horizontal motion directly over the pad and descends purely vertically to ignore prop-wash dust.
+  3. **Touchdown & Disarm (< 0.25m):** Node automatically calls ArduPilot `LAND` mode. ArduPilot's landing detector senses ground contact and disarms all 4 motors cleanly.
+* **Safety Takeover:** Keep your RC transmitter in hand. Flipping the flight mode switch back to `LOITER` immediately cancels companion computer control.
 
 ---
 
@@ -203,23 +252,45 @@ ros2 run rqt_image_view rqt_image_view
 
 ## 5. Physical Flight Bringup (Raspberry Pi + Pixhawk)
 
-### Step 1: On the Ground Control Station (Laptop)
-1. Connect to the drone via Mission Planner on your standard COM port.
-2. Press `Ctrl + F`, click **Mavlink**, and open a **UDP Client** on `127.0.0.1:14550`.
-3. Run the GCS script to generate the exact FOV footprint and tunnel it to the drone:
-   ```bash
-   python3 ~/ros2_ws/src/addc/search_area_setup.py
-   ```
-4. Enter `udp,14550` as your connection string and click Upload. Mission Planner will instantly forward the waypoints to the drone!
+### Step 1: Pre-Flight Safety Checklist (Ground Station & Hardware)
+1. Ensure the Arducam IMX296 lens is clean and focused.
+2. Power on the Pixhawk outdoors and wait for a solid 3D GPS lock (green flashing/solid LED).
+3. Ensure the Safety Pilot's RC transmitter is powered on, bound, and Flight Mode on **CH5** is verified (Pos 1: POSHOLD/LOITER, Pos 2: GUIDED, Pos 3: RTL).
+4. Place the drone directly over the takeoff/landing pad facing forward.
 
-### Step 2: On the Drone (Raspberry Pi SSH)
+### Step 2: On the Ground Control Station (Windows Laptop Running Mission Planner)
+1. Plug in your telemetry radio and connect Mission Planner on your COM port (e.g. `COM5` @ `57600` baud).
+2. Press `Ctrl + F`, click the **Mavlink** button, and open a **UDP Client** on `127.0.0.1:14550`.
+3. Open Command Prompt/PowerShell on the laptop and run:
+   ```cmd
+   python search_area_setup.py
+   ```
+4. Select `udp:127.0.0.1:14550`, load your competition boundary `.poly` file, set cruise altitude to `3.0m`, and click **Generate & Upload to Drone**.
+*(The 50+ grid waypoints will instantly beam through Mission Planner into the Pixhawk's RAM).*
+
+### Step 3: Standalone Search Test (Optional In-Air Verification)
+If you want to test **only** the autonomous search grid in the sky without vision or precision landing:
+```bash
+# Terminal 1: Start MAVROS
+ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
+
+# Terminal 2: Start Search Planner
+ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+
+# Terminal 3: Start Mission Orchestrator
+ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+```
+
+### Step 4: Full Competition Mission Launch (Entire Pipeline)
+When ready for the full autonomous competition run (Takeoff $\to$ Search $\to$ QR Decode $\to$ HMI Sync $\to$ Return to Home $\to$ Precision Landing):
+
 ```bash
 # High-Performance Competition Launch (Mutes high-frequency ROS 2 logs, leaves critical phases on)
 source ~/ros2_ws/install/setup.bash
-ros2 launch addc_autonomy flight_bringup.launch.py enable_gui:=false competition_mode:=true
+ros2 launch addc_autonomy flight_bringup.launch.py search_altitude:=3.0 enable_gui:=false competition_mode:=true
 
 # Standard Testing Launch (Shows full verbose logs for debugging)
-ros2 launch addc_autonomy flight_bringup.launch.py enable_gui:=false competition_mode:=false
+ros2 launch addc_autonomy flight_bringup.launch.py search_altitude:=3.0 enable_gui:=false competition_mode:=false
 ```
 *(The physical launch file automatically enables the Fault-Tolerant Watchdog heartbeat, dynamically pulls waypoints, and uses PyZBar via the Picamera2 module).*
 

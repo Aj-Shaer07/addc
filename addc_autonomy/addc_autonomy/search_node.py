@@ -92,6 +92,9 @@ class SearchNode(Node):
         # Fault-Tolerant Heartbeat Publisher
         self.health_pub = self.create_publisher(Bool, '/addc/health/search_node', 10)
         self.health_timer = self.create_timer(0.5, self._publish_health)
+        
+        # Periodic Waypoint Stream (ensures setpoints are continuously broadcast while active)
+        self.wp_stream_timer = self.create_timer(0.5, self._periodic_wp_stream)
 
         # Waypoint Pull Client
         self.mission_pull_cli = self.create_client(WaypointPull, '/mavros/mission/pull')
@@ -197,11 +200,17 @@ class SearchNode(Node):
             self.current_idx = 0
             self.get_logger().info(f"[Search] Auto-ingested {len(wps)} dynamic global waypoints from GCS Mission upload!")
             
-            # Calculate True Dynamic Sectors
+            # Calculate True Dynamic Sectors and update arena bounds
             min_x = min([w[0] for w in wps])
             max_x = max([w[0] for w in wps])
             min_y = min([w[1] for w in wps])
             max_y = max([w[1] for w in wps])
+            
+            # Dynamically update arena bounds so HMI ROI and ROI expansions operate within the true uploaded arena
+            self.x_min = min_x
+            self.x_max = max_x
+            self.y_min = min_y
+            self.y_max = max_y
             
             mid_x = (min_x + max_x) / 2.0
             mid_y = (min_y + max_y) / 2.0
@@ -363,6 +372,18 @@ class SearchNode(Node):
         wp.pose.position.z = float(z)
         self.target_waypoint_pub.publish(wp)
         self.get_logger().info(f"[Search] Progress [{self.current_idx+1}/{len(self.waypoints)}]: Heading to X={x:.1f}, Y={y:.1f}, Z={z:.1f} ({'ROI' if self.is_in_roi_mode else 'GLOBAL'})")
+
+    def _periodic_wp_stream(self):
+        """Silently re-streams current target waypoint at 2 Hz while actively searching."""
+        if self.is_active and self.waypoints and self.current_idx < len(self.waypoints):
+            x, y, z = self.waypoints[self.current_idx]
+            wp = PoseStamped()
+            wp.header.stamp = self.get_clock().now().to_msg()
+            wp.header.frame_id = "map"
+            wp.pose.position.x = float(x)
+            wp.pose.position.y = float(y)
+            wp.pose.position.z = float(z)
+            self.target_waypoint_pub.publish(wp)
 
 
 def main(args=None):

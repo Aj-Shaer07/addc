@@ -4,6 +4,10 @@ test_sitl_roi_preemption.py - Integration test for HMI Bridge HTTP server
 and priority ROI payload parsing.
 """
 
+import sys
+import os
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 import json
 import threading
 import time

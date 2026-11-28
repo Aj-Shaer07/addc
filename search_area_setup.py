@@ -6,7 +6,7 @@ from pymavlink import mavutil
 from serial.tools import list_ports
 
 
-TELEMETRY_BAUD = 56700
+TELEMETRY_BAUD = 57600
 
 
 def normalize_connection_string(connection_string):
@@ -125,7 +125,11 @@ def upload_mission(connection_string, waypoints):
     try:
         connection_string = normalize_connection_string(connection_string)
         print(f"Connecting to {connection_string}...")
-        master = mavutil.mavlink_connection(connection_string)
+        if "," in connection_string and not (connection_string.startswith("tcp:") or connection_string.startswith("udp:")):
+            device, baud_str = connection_string.split(",", 1)
+            master = mavutil.mavlink_connection(device, baud=int(baud_str.strip()))
+        else:
+            master = mavutil.mavlink_connection(connection_string)
         master.wait_heartbeat(timeout=5)
         if not master.target_system:
             raise Exception("No heartbeat received from drone.")
@@ -239,11 +243,11 @@ class SearchAreaApp:
         self.root.title("ADDC Search Grid Generator")
         self.root.geometry("450x350")
         
-        tk.Label(root, text=f"Telemetry COM port (baud fixed at {TELEMETRY_BAUD}):").pack(pady=5)
+        tk.Label(root, text="Connection String or COM port (e.g. udp:127.0.0.1:14550, COM5):").pack(pady=5)
         connection_frame = tk.Frame(root)
         connection_frame.pack()
         self.port_combo = ttk.Combobox(
-            connection_frame, width=18, state="readonly"
+            connection_frame, width=28
         )
         self.port_combo.pack(side=tk.LEFT, padx=(0, 5))
         tk.Button(
@@ -275,7 +279,7 @@ class SearchAreaApp:
         self.trees = []
 
     def refresh_ports(self):
-        ports = sorted(
+        detected = sorted(
             (port.device for port in list_ports.comports()),
             key=lambda value: (
                 0,
@@ -284,14 +288,16 @@ class SearchAreaApp:
             if value.upper().startswith("COM") and value[3:].isdigit()
             else (1, value),
         )
-        self.port_combo["values"] = ports
-        if ports:
-            if "COM5" in ports:
+        presets = ["udp:127.0.0.1:14550", "tcp:127.0.0.1:5760"]
+        options = presets + detected
+        self.port_combo["values"] = options
+        if not self.port_combo.get():
+            if "COM5" in detected:
                 self.port_combo.set("COM5")
+            elif detected:
+                self.port_combo.set(detected[0])
             else:
-                self.port_combo.current(0)
-        else:
-            self.port_combo.set("")
+                self.port_combo.set("udp:127.0.0.1:14550")
         
     def load_poly(self):
         filename = filedialog.askopenfilename(filetypes=[("Polygon files", "*.poly"), ("All files", "*.*")])
@@ -324,14 +330,21 @@ class SearchAreaApp:
         
         # Calculate optimal grid
         wps = generate_grid_gps(self.poly_lats, self.poly_lons, self.trees, alt, fov)
-        port = self.port_combo.get()
-        if not port:
+        raw_conn = self.port_combo.get().strip()
+        if not raw_conn:
             messagebox.showerror(
                 "Error",
-                "No COM port selected. Connect the telemetry radio and click Refresh.",
+                "No connection target selected. Connect telemetry radio or enter udp:127.0.0.1:14550.",
             )
             return
-        conn = f"{port},{TELEMETRY_BAUD}"
+            
+        if not (raw_conn.startswith("tcp:") or raw_conn.startswith("udp:") or raw_conn.startswith("tcp,") or raw_conn.startswith("udp,") or ":" in raw_conn):
+            if "," not in raw_conn:
+                conn = f"{raw_conn},{TELEMETRY_BAUD}"
+            else:
+                conn = raw_conn
+        else:
+            conn = raw_conn
         
         # Upload
         success = upload_mission(conn, wps)
@@ -345,8 +358,8 @@ class SearchAreaApp:
         else:
             messagebox.showerror(
                 "Error",
-                f"Failed to upload to {port} at {TELEMETRY_BAUD} baud. "
-                "Ensure Mission Planner is disconnected from this COM port.",
+                f"Failed to upload to {conn}. "
+                "Check connection string or ensure Mission Planner is not blocking the port.",
             )
 
 if __name__ == "__main__":

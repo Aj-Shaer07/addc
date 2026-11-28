@@ -23,17 +23,34 @@ class MissionControlNode(Node):
         # Parameters
         if not self.has_parameter('use_sim_time'):
             self.declare_parameter('use_sim_time', False)
-        self.declare_parameter('search_altitude', 3.0)
+        if not self.has_parameter('search_altitude'):
+            self.declare_parameter('search_altitude', 3.0)
+        if not self.has_parameter('target_altitude'):
+            self.declare_parameter('target_altitude', 3.0)
         
-        self.search_altitude = float(self.get_parameter('search_altitude').value)
+        # Support both 'target_altitude' and 'search_altitude' parameters
+        raw_alt = self.get_parameter('target_altitude').value
+        if raw_alt is None or raw_alt == 3.0:
+            raw_alt = self.get_parameter('search_altitude').value
+        self.search_altitude = float(raw_alt)
+        
+        # Safety floor check: prevent setting altitude so low the drone slams into ground
+        if self.search_altitude < 1.5:
+            self.get_logger().warn(f"[Orchestrator] Requested altitude {self.search_altitude}m is dangerously low. Enforcing 2.0m minimum.")
+            self.search_altitude = 2.0
+            
+        self.get_logger().info(f"[Orchestrator] Target cruise & search altitude set to: {self.search_altitude:.2f}m")
         
         # Internal States
         self.current_state = "INIT"
         self.mavros_state = State()
         self.current_pose = PoseStamped()
         self.target_pose = PoseStamped()
+        self.latest_search_wp = None
         self.target_found = False
         self.last_service_time = self.get_clock().now()
+        self.takeoff_start_time = None
+        self.camera_release_start_time = None
         
         # Dynamic Home Location (recorded at takeoff)
         self.home_x = 0.0
@@ -54,6 +71,7 @@ class MissionControlNode(Node):
         # ADDC Subnets & Publishers
         self.vision_sub = self.create_subscription(String, '/addc/vision/decoded_digits', self._vision_cb, 10)
         self.search_wp_sub = self.create_subscription(PoseStamped, '/addc/search/waypoint', self._search_wp_cb, 10)
+        self.search_completed_sub = self.create_subscription(Bool, '/addc/search/completed', self._search_completed_cb, 10)
         self.search_activate_pub = self.create_publisher(Bool, '/addc/search/activate', 10)
         self.state_pub = self.create_publisher(String, '/addc/mission/state', 10)
         self.land_cmd_sub = self.create_subscription(String, '/addc/mission/land_cmd', self._land_cmd_cb, 10)
@@ -99,14 +117,25 @@ class MissionControlNode(Node):
             self.current_state = "TARGET_FOUND"
 
     def _search_wp_cb(self, msg: PoseStamped):
+        self.latest_search_wp = msg
         if self.current_state == "SEARCHING":
             self.target_pose = msg
             self.target_pose.pose.orientation.w = 1.0
+
+    def _search_completed_cb(self, msg: Bool):
+        if msg.data and self.current_state == "SEARCHING":
+            self.get_logger().warn("[Orchestrator] Search pattern exhausted without target detection! Executing failsafe Return to Home...")
+            self._publish_search_activation(False)
+            self.target_pose.pose.position.x = self.home_x
+            self.target_pose.pose.position.y = self.home_y
+            self.target_pose.pose.position.z = self.search_altitude
+            self.current_state = "RETURN_TO_HOME"
 
     def _land_cmd_cb(self, msg: String):
         if msg.data == "LAND":
             self.get_logger().info("[Orchestrator] Received LAND override from Precision Landing Node! Executing...")
             self._set_mode("LAND")
+            self.current_state = "LANDING"
 
     def _set_mode(self, mode: str):
         if self.set_mode_client.service_is_ready():
@@ -204,18 +233,34 @@ class MissionControlNode(Node):
                     self.home_set_requested = True
                     self.last_service_time = now
                 else:
+                    # Verify we have valid local position telemetry from FCU
+                    if self.current_pose.header.stamp.sec == 0:
+                        self.get_logger().warn("[Orchestrator] Waiting for valid local position telemetry before takeoff...")
+                        return
+                        
                     self.home_x = self.current_pose.pose.position.x
                     self.home_y = self.current_pose.pose.position.y
-                    self.get_logger().info(f"[Orchestrator] Recorded Local HOME as X={self.home_x:.2f}, Y={self.home_y:.2f}. Sending Takeoff to {self.search_altitude}m")
+                    
+                    # Lock target_pose to home at search_altitude during takeoff
+                    self.target_pose.pose.position.x = self.home_x
+                    self.target_pose.pose.position.y = self.home_y
+                    self.target_pose.pose.position.z = self.search_altitude
+                    
+                    self.get_logger().info(f"[Orchestrator] Recorded Local HOME as X={self.home_x:.2f}, Y={self.home_y:.2f}. Initiating Takeoff to {self.search_altitude:.2f}m")
                     self._takeoff(self.search_altitude)
+                    self.takeoff_start_time = now
                     self.current_state = "TAKEOFF"
                     self.last_service_time = now
 
         elif self.current_state == "TAKEOFF":
-            # Check altitude reach threshold
-            if self.current_pose.pose.position.z > 1.0:
-                self.get_logger().info("[Orchestrator] Altitude reached. Activating Search Grid.")
+            # Safety: Ensure drone climbs to at least 85% of commanded altitude before enabling horizontal search
+            climb_threshold = max(1.5, self.search_altitude - 0.4)
+            if self.current_pose.pose.position.z >= climb_threshold:
+                self.get_logger().info(f"[Orchestrator] Takeoff altitude reached ({self.current_pose.pose.position.z:.2f}m >= {climb_threshold:.2f}m). Activating Search Grid.")
                 self._publish_search_activation(True)
+                if self.latest_search_wp is not None:
+                    self.target_pose = self.latest_search_wp
+                    self.target_pose.pose.orientation.w = 1.0
                 self.current_state = "SEARCHING"
 
         elif self.current_state == "SEARCHING":
@@ -228,7 +273,7 @@ class MissionControlNode(Node):
             self.get_logger().info("[Orchestrator] Halting Search Node.")
             self._publish_search_activation(False)
             
-            self.get_logger().info(f"[Orchestrator] Returning to HOME ({self.home_x:.2f}, {self.home_y:.2f}) before precision landing.")
+            self.get_logger().info(f"[Orchestrator] Returning to HOME ({self.home_x:.2f}, {self.home_y:.2f}) at altitude {self.search_altitude:.2f}m before precision landing.")
             self.target_pose.pose.position.x = self.home_x
             self.target_pose.pose.position.y = self.home_y
             self.target_pose.pose.position.z = self.search_altitude
@@ -239,12 +284,17 @@ class MissionControlNode(Node):
             
             # Check if drone reached origin
             dist = math.hypot(self.current_pose.pose.position.x - self.home_x, self.current_pose.pose.position.y - self.home_y)
-            if dist < 0.5:
-                self.get_logger().info("[Orchestrator] Reached HOME. Triggering Precision Landing.")
-                
-                self.get_logger().info("[Orchestrator] Releasing Camera from QR Node.")
+            if dist < 0.6:
+                self.get_logger().info("[Orchestrator] Reached HOME. Requesting camera release from QR node...")
                 self._call_trigger_service(self.release_cam_client)
-                
+                self.camera_release_start_time = now
+                self.current_state = "RELEASING_CAMERA"
+
+        elif self.current_state == "RELEASING_CAMERA":
+            # Allow 1.5 seconds for camera hardware device lock to be released cleanly
+            elapsed_release = (now - self.camera_release_start_time).nanoseconds / 1e9
+            if elapsed_release > 1.5:
+                self.get_logger().info("[Orchestrator] Camera hardware released. Triggering Precision Landing node.")
                 self._call_trigger_service(self.landing_start_client)
                 self.current_state = "LANDING"
 
