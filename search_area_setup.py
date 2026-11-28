@@ -237,42 +237,87 @@ def upload_mission(connection_string, waypoints):
         if master is not None:
             master.close()
 
+def export_waypoints_file(filepath, waypoints, home_lat=None, home_lon=None):
+    """Exports waypoints to standard Mission Planner QGC WPL 110 format."""
+    if not waypoints:
+        raise ValueError("No waypoints generated.")
+    
+    if home_lat is None or home_lon is None:
+        home_lat, home_lon = waypoints[0][0], waypoints[0][1]
+
+    alt = waypoints[0][2] if waypoints else 3.0
+
+    lines = ["QGC WPL 110\n"]
+    # 0: Home position
+    lines.append(f"0\t1\t0\t16\t0\t0\t0\t0\t{home_lat:.8f}\t{home_lon:.8f}\t0.000000\t1\n")
+    # 1: Takeoff to target altitude
+    lines.append(f"1\t0\t3\t22\t0\t0\t0\t0\t0.00000000\t0.00000000\t{alt:.2f}\t1\n")
+    # 2..N+1: Boustrophedon survey waypoints
+    for i, (lat, lon, wp_alt) in enumerate(waypoints, start=2):
+        lines.append(f"{i}\t0\t3\t16\t0\t0\t0\t0\t{lat:.8f}\t{lon:.8f}\t{wp_alt:.2f}\t1\n")
+    # N+2: Return / Land
+    lines.append(f"{len(waypoints)+2}\t0\t3\t21\t0\t0\t0\t0\t{home_lat:.8f}\t{home_lon:.8f}\t0.000000\t1\n")
+
+    with open(filepath, 'w') as f:
+        f.writelines(lines)
+    return len(waypoints) + 2
+
+
 class SearchAreaApp:
     def __init__(self, root):
         self.root = root
         self.root.title("ADDC Search Grid Generator")
-        self.root.geometry("450x350")
+        self.root.geometry("480x420")
         
-        tk.Label(root, text="Connection String or COM port (e.g. udp:127.0.0.1:14550, COM5):").pack(pady=5)
-        connection_frame = tk.Frame(root)
-        connection_frame.pack()
-        self.port_combo = ttk.Combobox(
-            connection_frame, width=28
-        )
-        self.port_combo.pack(side=tk.LEFT, padx=(0, 5))
-        tk.Button(
-            connection_frame, text="Refresh", command=self.refresh_ports
-        ).pack(side=tk.LEFT)
-        self.refresh_ports()
-        
-        self.poly_btn = tk.Button(root, text="Load Mission Planner .poly file", command=self.load_poly)
+        self.poly_btn = tk.Button(root, text="1. Load Mission Planner .poly Boundary File", command=self.load_poly, font=("Arial", 10, "bold"))
         self.poly_btn.pack(pady=10)
         
         self.poly_label = tk.Label(root, text="Boundary: None loaded", fg="red")
         self.poly_label.pack()
         
-        tk.Label(root, text="Camera FOV (deg):").pack(pady=5)
-        self.fov_entry = tk.Entry(root)
+        params_frame = tk.Frame(root)
+        params_frame.pack(pady=5)
+        
+        tk.Label(params_frame, text="Camera FOV (deg):").grid(row=0, column=0, padx=5, pady=3, sticky="e")
+        self.fov_entry = tk.Entry(params_frame, width=10)
         self.fov_entry.insert(0, "55")
-        self.fov_entry.pack()
+        self.fov_entry.grid(row=0, column=1, padx=5, pady=3)
         
-        tk.Label(root, text="Search Altitude (m):").pack(pady=5)
-        self.alt_entry = tk.Entry(root)
+        tk.Label(params_frame, text="Search Altitude (m):").grid(row=1, column=0, padx=5, pady=3, sticky="e")
+        self.alt_entry = tk.Entry(params_frame, width=10)
         self.alt_entry.insert(0, "3.0")
-        self.alt_entry.pack()
+        self.alt_entry.grid(row=1, column=1, padx=5, pady=3)
+
+        # Mission Planner Direct File Export (Recommended - No COM Port Conflicts!)
+        export_frame = tk.LabelFrame(root, text="Recommended: Save File for Mission Planner (No Disconnect Needed!)", padx=10, pady=8)
+        export_frame.pack(fill="x", padx=15, pady=10)
         
-        self.upload_btn = tk.Button(root, text="Generate & Upload to Drone", command=self.upload, bg="lightgreen")
-        self.upload_btn.pack(pady=20)
+        self.export_btn = tk.Button(
+            export_frame,
+            text="2. Save as .waypoints File (Load in Mission Planner)",
+            command=self.save_waypoints,
+            bg="#2196F3",
+            fg="white",
+            font=("Arial", 10, "bold"),
+            pady=4
+        )
+        self.export_btn.pack(fill="x")
+        tk.Label(export_frame, text="Keeps telemetry connected in Mission Planner!\nIn Mission Planner: Go to 'Plan' -> 'Load File' -> Click 'Write'.", font=("Arial", 8, "italic")).pack(pady=2)
+
+        # Direct MAVLink Upload (SITL or Dedicated Port)
+        direct_frame = tk.LabelFrame(root, text="Optional: Direct MAVLink Upload (SITL or Standalone Port)", padx=10, pady=5)
+        direct_frame.pack(fill="x", padx=15, pady=5)
+        
+        conn_subframe = tk.Frame(direct_frame)
+        conn_subframe.pack(pady=2)
+        tk.Label(conn_subframe, text="Target:").pack(side=tk.LEFT)
+        self.port_combo = ttk.Combobox(conn_subframe, width=22)
+        self.port_combo.pack(side=tk.LEFT, padx=5)
+        tk.Button(conn_subframe, text="Refresh", command=self.refresh_ports).pack(side=tk.LEFT)
+        self.refresh_ports()
+        
+        self.upload_btn = tk.Button(direct_frame, text="Direct Upload (Requires Disconnecting MP)", command=self.upload, bg="#e0e0e0")
+        self.upload_btn.pack(pady=4)
         
         self.poly_lats = []
         self.poly_lons = []
@@ -315,6 +360,47 @@ class SearchAreaApp:
                 self.poly_label.config(text=f"Boundary: {len(self.poly_lats)} points loaded", fg="green")
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to parse .poly file: {e}")
+
+    def save_waypoints(self):
+        """Generates grid and exports to a .waypoints file for direct loading in Mission Planner."""
+        if not self.poly_lats:
+            messagebox.showerror("Error", "Please load a boundary .poly file first.")
+            return
+
+        try:
+            alt = float(self.alt_entry.get())
+            fov = float(self.fov_entry.get())
+        except ValueError:
+            messagebox.showerror("Error", "Altitude and FOV must be numeric values.")
+            return
+
+        wps = generate_grid_gps(self.poly_lats, self.poly_lons, self.trees, alt, fov)
+        if not wps:
+            messagebox.showerror("Error", "No waypoints generated within boundary.")
+            return
+
+        filepath = filedialog.asksaveasfilename(
+            defaultextension=".waypoints",
+            initialfile="addc_mission.waypoints",
+            filetypes=[("Mission Planner Waypoints", "*.waypoints"), ("All Files", "*.*")]
+        )
+        if not filepath:
+            return
+
+        try:
+            count = export_waypoints_file(filepath, wps)
+            messagebox.showinfo(
+                "Mission File Saved Successfully!",
+                f"Generated {len(wps)} grid waypoints ({count} total mission items)!\n\n"
+                f"Saved to: {filepath}\n\n"
+                "NEXT STEP IN MISSION PLANNER (Keep Telemetry Connected!):\n"
+                "1. Switch to 'Plan' (Flight Plan) screen.\n"
+                "2. Click 'Load File' and select this file.\n"
+                "3. Click 'Write' (or 'Write WPs').\n\n"
+                "Done! Mission is instantly uploaded to the drone!"
+            )
+        except Exception as e:
+            messagebox.showerror("Export Error", f"Failed to save waypoints file: {e}")
                 
     def upload(self):
         if not self.poly_lats:

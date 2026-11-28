@@ -258,15 +258,32 @@ ros2 run rqt_image_view rqt_image_view
 3. Ensure the Safety Pilot's RC transmitter is powered on, bound, and Flight Mode on **CH5** is verified (Pos 1: POSHOLD/LOITER, Pos 2: GUIDED, Pos 3: RTL).
 4. Place the drone directly over the takeoff/landing pad facing forward.
 
-### Step 2: On the Ground Control Station (Windows Laptop Running Mission Planner)
-1. Plug in your telemetry radio and connect Mission Planner on your COM port (e.g. `COM5` @ `57600` baud).
-2. Press `Ctrl + F`, click the **Mavlink** button, and open a **UDP Client** on `127.0.0.1:14550`.
-3. Open Command Prompt/PowerShell on the laptop and run:
-   ```cmd
+### Step 2: On the Ground Control Station (Laptop Running Mission Planner)
+**Keep Mission Planner connected to your telemetry radio at all times! Do NOT disconnect!**
+
+#### Method A: Instant .waypoints File Export (Recommended - No COM Port Conflicts!)
+1. Run the grid generator tool on your laptop:
+   ```bash
    python search_area_setup.py
    ```
-4. Select `udp:127.0.0.1:14550`, load your competition boundary `.poly` file, set cruise altitude to `3.0m`, and click **Generate & Upload to Drone**.
-*(The 50+ grid waypoints will instantly beam through Mission Planner into the Pixhawk's RAM).*
+2. Click **Load Mission Planner .poly Boundary File** and select your arena polygon.
+3. Verify Search Altitude is set to `3.0m` (or competition requirement).
+4. Click the blue button: **"Save as .waypoints File (Load in Mission Planner)"** and save as `addc_mission.waypoints`.
+5. In Mission Planner (already connected to the drone):
+   * Switch to the **Plan** (Flight Plan) tab at the top.
+   * On the right-side panel, click **Load File** and select `addc_mission.waypoints`.
+   * You will see the entire boustrophedon search grid plotted on the satellite map.
+   * Click **Write** (or **Write WPs**) on the right-side panel.
+   * *Done in 3 seconds! Mission is beamed directly into Pixhawk RAM without closing Mission Planner!*
+
+#### Method B: Native Mission Planner Survey Grid (Zero Python Scripts)
+1. In Mission Planner **Plan** screen, draw or load your arena polygon.
+2. Right-click inside the polygon $\to$ select **Auto WP** $\to$ **Survey (Grid)**.
+3. In the Survey dialog, set:
+   * **Altitude:** `3.0m`
+   * **Lane Spacing / Footprint:** `2.0m` (or based on camera FOV)
+4. Click **Accept**, then click **Write** on the right side.
+*(When the drone launches, `search_node` automatically pulls this mission from the Pixhawk!)*
 
 ### Step 3: Standalone Search Test (Optional In-Air Verification)
 If you want to test **only** the autonomous search grid in the sky without vision or precision landing:
