@@ -55,6 +55,8 @@ class TestMissionControlLogic(unittest.TestCase):
         def side_effect_get_param(name):
             if name in ['use_sim_time', 'start_type_description_service']:
                 return Parameter(name, Parameter.Type.BOOL, False)
+            elif name in ['require_vision', 'enable_watchdog']:
+                return Parameter(name, Parameter.Type.BOOL, True)
             elif name in ['search_altitude', 'target_altitude']:
                 return Parameter(name, Parameter.Type.DOUBLE, 3.0)
             return Parameter(name, Parameter.Type.DOUBLE, 0.0)

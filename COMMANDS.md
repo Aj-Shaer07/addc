@@ -143,7 +143,7 @@ ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
 ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false -p search_altitude:=3.0
 
 # Terminal 3: Start Mission Orchestrator (Bypasses vision, dedicates flight to pure search grid)
-ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0 -p require_vision:=false
 ```
 
 **7. Tailscale & Flutter HMI Test**
@@ -179,7 +179,7 @@ ros2 topic echo /mavros/setpoint_velocity/cmd_vel
   * Cover the camera or remove the pad: Terminal 1 logs `[Landing] Pad not in FOV. Engaging SPIRAL SEARCH.` and commands expanding circular search velocities.
 
 #### Option B: Standalone Flight Test (In the Air - Precision Landing Only)
-*(Tests real autonomous centering descent, washout lock, and automatic touchdown disarm in the sky)*
+*(Tests real autonomous centering descent, washout lock, climb-on-loss safety, elevated pad clearance, and automatic touchdown disarm in the sky)*
 ```bash
 # Step 1: Start MAVROS (UART to Pixhawk)
 ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
@@ -193,10 +193,12 @@ ros2 run addc_autonomy precision_landing --ros-args -p use_sim_time:=false -p en
 # Step 4 (Terminal 3): Trigger the autonomous landing sequence
 ros2 service call /addc/landing/start std_srvs/srv/Trigger
 ```
-* **Autonomous In-Flight Behavior:**
-  1. **Visual Servoing (3.0m to 0.5m):** Drone stays in `GUIDED` mode, continuously adjusts pitch/roll to center over the pad while descending at 0.3 m/s.
-  2. **Washout Lock (0.5m to 0.25m):** Drone freezes horizontal motion directly over the pad and descends purely vertically to ignore prop-wash dust.
-  3. **Touchdown & Disarm (< 0.25m):** Node automatically calls ArduPilot `LAND` mode. ArduPilot's landing detector senses ground contact and disarms all 4 motors cleanly.
+* **Autonomous In-Flight Safety Behavior:**
+  1. **Align-then-Descend Centering (3.0m):** Drone holds vertical altitude ($vz = 0.0$) until centered over the pad ($|err| \le 0.15$). It descends only when aligned. If wind causes drift ($|err| > 0.35$), descent pauses automatically to re-center.
+  2. **Climb-on-Loss Safety (< 1.2m):** If the pad is lost at low altitude ($< 1.2\text{m}$), the drone **does not spiral** near the ground or clip an elevated pad. It automatically climbs vertically back to $2.0\text{m}$ at $+0.35\,\text{m/s}$ to widen its FOV and reacquire before spiraling.
+  3. **Search Timeout & Elevated Pad Abort (20s):** If the pad is not visible for 20 seconds, the drone translates **$1.5\text{m}$ away from the elevated pad platform** onto safe, flat ground and executes ArduPilot `LAND` mode to prevent clipping props/legs on the platform.
+  4. **Washout Lock (0.5m to 0.25m):** Drone freezes horizontal motion directly over the pad and descends purely vertically to ignore prop-wash dust.
+  5. **Touchdown & Disarm (< 0.25m):** Node automatically calls ArduPilot `LAND` mode. ArduPilot's landing detector senses ground contact and disarms all 4 motors cleanly.
 * **Safety Takeover:** Keep your RC transmitter in hand. Flipping the flight mode switch back to `LOITER` immediately cancels companion computer control.
 
 ---
@@ -294,8 +296,8 @@ ros2 launch mavros apm.launch fcu_url:=/dev/ttyAMA0:921600
 # Terminal 2: Start Search Planner
 ros2 run addc_autonomy search_node --ros-args -p use_sim_time:=false -p search_altitude:=3.0
 
-# Terminal 3: Start Mission Orchestrator
-ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0
+# Terminal 3: Start Mission Orchestrator (bypasses vision for search-only test)
+ros2 run addc_autonomy mission_control --ros-args -p use_sim_time:=false -p search_altitude:=3.0 -p require_vision:=false
 ```
 
 ### Step 4: Full Competition Mission Launch (Entire Pipeline)

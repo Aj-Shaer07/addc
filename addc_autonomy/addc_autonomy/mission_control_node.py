@@ -27,6 +27,13 @@ class MissionControlNode(Node):
             self.declare_parameter('search_altitude', 3.0)
         if not self.has_parameter('target_altitude'):
             self.declare_parameter('target_altitude', 3.0)
+        if not self.has_parameter('require_vision'):
+            self.declare_parameter('require_vision', True)
+        if not self.has_parameter('enable_watchdog'):
+            self.declare_parameter('enable_watchdog', True)
+
+        self.require_vision = bool(self.get_parameter('require_vision').value)
+        self.enable_watchdog = bool(self.get_parameter('enable_watchdog').value)
         
         # Support both 'target_altitude' and 'search_altitude' parameters
         raw_alt = self.get_parameter('target_altitude').value
@@ -39,7 +46,7 @@ class MissionControlNode(Node):
             self.get_logger().warn(f"[Orchestrator] Requested altitude {self.search_altitude}m is dangerously low. Enforcing 2.0m minimum.")
             self.search_altitude = 2.0
             
-        self.get_logger().info(f"[Orchestrator] Target cruise & search altitude set to: {self.search_altitude:.2f}m")
+        self.get_logger().info(f"[Orchestrator] Target cruise & search altitude set to: {self.search_altitude:.2f}m (Watchdog={self.enable_watchdog}, RequireVision={self.require_vision})")
         
         # Internal States
         self.current_state = "INIT"
@@ -92,13 +99,15 @@ class MissionControlNode(Node):
         
         # Fault-Tolerant Watchdog
         self.health_stamps = {
-            'qr_ros': self.get_clock().now(),
             'search_node': self.get_clock().now()
         }
         self.health_subs = {
-            'qr_ros': self.create_subscription(Bool, '/addc/health/qr_ros', lambda msg: self._health_cb(msg, 'qr_ros'), 10),
             'search_node': self.create_subscription(Bool, '/addc/health/search_node', lambda msg: self._health_cb(msg, 'search_node'), 10)
         }
+        if self.require_vision:
+            self.health_stamps['qr_ros'] = self.get_clock().now()
+            self.health_subs['qr_ros'] = self.create_subscription(Bool, '/addc/health/qr_ros', lambda msg: self._health_cb(msg, 'qr_ros'), 10)
+            
         self.drone_halted = False
         self.watchdog_timer = self.create_timer(0.2, self._watchdog_loop)
         
@@ -172,6 +181,10 @@ class MissionControlNode(Node):
             self.health_stamps[node_name] = self.get_clock().now()
 
     def _watchdog_loop(self):
+        # Return immediately if watchdog disabled
+        if not self.enable_watchdog:
+            return
+
         # Don't halt if not actively flying a mission
         if self.current_state not in ["SEARCHING", "TARGET_FOUND"]:
             return
@@ -261,6 +274,9 @@ class MissionControlNode(Node):
                 if self.latest_search_wp is not None:
                     self.target_pose = self.latest_search_wp
                     self.target_pose.pose.orientation.w = 1.0
+                # Refresh health stamps so startup/climb time doesn't consume watchdog grace period
+                for k in self.health_stamps:
+                    self.health_stamps[k] = now
                 self.current_state = "SEARCHING"
 
         elif self.current_state == "SEARCHING":
